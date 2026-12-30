@@ -1,0 +1,14 @@
+{
+  "_comment": "YM7129 を載せた RE:Birth 形式のモジュールの定義。take.py が fitom_hw.dll に渡す。A0 = 0 でレジスタ番号、A0 = 1 で値を書く",
+  "modules": [
+    {
+      "name": "OPK2",
+      "description": "OPK2 (YM7129)",
+      "clock": 3579545,
+      "chips": [
+        { "chip": "OPK2", "alternatives": ["OPK"],
+          "ports": [ { "address": 0, "data": 1 } ] }
+      ]
+    }
+  ]
+}
