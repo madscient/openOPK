@@ -507,6 +507,21 @@ def rhythm_rom():
     return s.done()
 
 
+def rhythm_step():
+    """リズムの波形の値の刻み。番号 6 を何度も鳴らして平均する。遅い打と速い打で、同じ標本が違う周波数に出る"""
+    s = Score()
+    s.w((0x01, 0xFF), *((0x80 + c, 0x0F) for c in range(4)), (0x84, 0x0F))
+    s.wait(0.2)
+    for name, value, count, sec in (('slow', 0xE0, 24, 1.85), ('fast', 0x60, 10, 0.97)):
+        for i in range(count):
+            s.w((0x80, value), (0x84, 0x0E))
+            t0 = s.t
+            s.w((0x84, 0x0F))
+            s.wait(sec)
+            s.seg(f'{name}_{i}', t0)
+    return s.done()
+
+
 def rhythm_gate():
     """リズムを途中で止められるか。鳴っている間の書き込みの効き方"""
     s = Score()
@@ -660,7 +675,7 @@ def rekey_ar():
 
 
 PARTS = {f.__name__: f for f in (smoke, pitch, indep, alias, level, env_decay, env_scale, env_attack, env_release, wave, rhythm,
-                                 tl_edge, channels, mix, rekey, scale_low, bits, rhythm_rom, rhythm_gate, rhythm_test, edges,
+                                 tl_edge, channels, mix, rekey, scale_low, bits, rhythm_rom, rhythm_step, rhythm_gate, rhythm_test, edges,
                                  rhythm_off, rekey_ar)}
 
 
