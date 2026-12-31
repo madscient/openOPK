@@ -137,7 +137,7 @@ namespace
 	}
 
 	constexpr int kRhythmLength = 16384;
-	constexpr double kRhythmGain = 1.11;    // 同じ値の FM に対する大きさ
+	constexpr double kRhythmGain = 1.18;    // 同じ値の FM に対する大きさ。DAC の歪みを掛けた 2 つの曲線の比を、波形の全体で均した値
 
 	struct { int begin, length, interval; } const kRhythm[8] = {
 		{ 8192, 400, 128 }, { 8592, 2048, 512 }, { 10640, 600, 128 }, { 11240, 2848, 512 },
@@ -385,21 +385,31 @@ namespace
 			worst = std::max(worst, std::fabs(static_cast<double>(both[i]) - a[i] - b[i]));
 		Near(worst, 0, 0, "DAC の歪みは、足す前のチャンネルごとに掛かる");
 
-		// リズムは、始まりの標本と今の標本を別々に曲線に通した差が出る。FM の 1 音の上の端は 4084、下の端は -4085
-		Chip fm;
-		fm.opk.SetDACCurve(true);
-		fm.Set({ { 0x12, 0x81 } });
-		const auto v = fm.Run(1024);
-		const double top = *std::max_element(v.begin(), v.end()), bottom = *std::min_element(v.begin(), v.end());
-		std::vector<int16_t> step(kRhythmLength, 4084);
-		std::fill(step.begin(), step.begin() + 50, static_cast<int16_t>(-4085));
-		Chip c;
-		c.Rhythm(step);
-		c.opk.SetDACCurve(true);
-		c.Set({ { 0x80, 0x60 }, { 0x84, 1 } });
-		const auto r = c.Run(300);
+		// 期待値は、ROM の値の 1 LSB（64）ごとの出力の高さを、番号 6 の録音で測った値。±48 より上は、標本の間に出る平均の値から求めた曲線による
+		const struct { int lsb; double height, tolerance; } steps[] = {
+			{ -96, -8497, 0.02 }, { -48, -3830, 0.01 }, { -27, -2081, 0.01 }, { -21, -1585, 0.01 }, { -13, -939, 0.01 }, { -5, -354, 0.01 },
+			{ 5, 211, 0.01 }, { 13, 564, 0.01 }, { 21, 963, 0.01 }, { 27, 1264, 0.01 }, { 48, 2394, 0.01 }, { 96, 5510, 0.02 } };
+		const auto hit = [](int begin, int then, unsigned volume = 0) {
+			std::vector<int16_t> wave(kRhythmLength, static_cast<int16_t>(then * 64));
+			std::fill(wave.begin(), wave.begin() + 50, static_cast<int16_t>(begin * 64));
+			Chip c;
+			c.Rhythm(wave);
+			c.opk.SetDACCurve(true);
+			c.Set({ { 0x80, 0x60 | volume }, { 0x84, 1 } });
+			return c.Run(300);
+		};
+		for (const auto& s : steps)
+		{
+			char what[80];
+			std::snprintf(what, sizeof what, "リズムに掛かる DAC の歪み、%d LSB", s.lsb);
+			Near(hit(0, s.lsb).back(), s.height, std::fabs(s.height) * s.tolerance + 1, what);
+		}
+		Near(hit(0, 200).back(), hit(0, 127).back(), 300, "8 ビットの範囲を越えた波形の値は、DAC の端で止まる（正の側）");
+		Near(hit(0, -200).back(), hit(0, -128).back(), 1, "8 ビットの範囲を越えた波形の値は、DAC の端で止まる（負の側）");
+		Near(hit(0, 42, 2).back(), 963, 11, "リズムに掛かる DAC の歪みは、音量を掛けた後の値で決まる");
+		const auto r = hit(-27, 27);
 		Near(*std::max_element(r.begin(), r.begin() + 140) - *std::min_element(r.begin(), r.begin() + 140), 0, 0, "DAC の歪みを掛けても、リズムは 0 から始まる");
-		Near(r.back(), (top - bottom) * kRhythmGain, 40, "リズムに掛かる DAC の歪み");
+		Near(r.back(), 1264 + 2081, 34, "波形の始まりが 0 でないときは、始まりと今の値を別々に曲線に通した差が出る");
 	}
 }
 
