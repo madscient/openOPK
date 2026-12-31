@@ -1038,13 +1038,62 @@ def test_rate():
     return s.done()
 
 
+def damp():
+    """鳴っている途中のキーオンで絞る動き。C の TL の bit7（解析表の DP）で変わるか。音域と KSR で速さが変わるか"""
+    s = Score()
+    s.w((0x01, 0xFF), *((0x80 + c, 0x0F) for c in range(4)), (0x84, 0x0E))
+    s.wait(1.7)
+    marker(s)
+
+    def voice(blk, mul, tl, b4=0):
+        s.op(0, MOD, tl=0xFF)
+        s.op(0, CAR, tl=tl, mul=mul, b4=b4)
+        s.ctl(0)
+        s.freq(0, blk, 320)
+
+    def again(name, blk, mul, tl, b4=0):
+        voice(blk, mul, tl, b4)
+        t0 = s.t
+        s.key(0, 1, mul, b4=b4)
+        s.wait(0.06)
+        s.key(0, 0, mul, b4=b4)
+        t1 = s.t
+        s.key(0, 1, mul, b4=b4)
+        s.wait(0.05)
+        s.seg(name, t0, blk=blk, fn=320, mul=mul, tl=tl, ksr=b4, again=round(t1 - t0, 6))
+        s.quiet(0, mul, 0.04)
+
+    # 7F と 80 は大きさがほぼ同じで、bit7 だけが違う
+    for i in range(4):
+        for tl in (0x00, 0x7F, 0x80):
+            again(f'tl{tl:02X}_{i}', 4, 2, tl)
+    # 音程を 1〜2kHz に揃えて、絞りにかかる時間を読みやすくする
+    for i in range(3):
+        for blk, mul in ((1, 15), (4, 2), (7, 0)):
+            for ksr in (0, 1):
+                again(f'b{blk}k{ksr}_{i}', blk, mul, 0x00, ksr)
+    # bit7 を立てたままキーオフしたときの消え方
+    for tl in (0x7F, 0x80):
+        voice(4, 2, tl)
+        t0 = s.t
+        s.key(0, 1, 2)
+        s.wait(0.05)
+        s.w((0x42, 0x06))
+        s.key(0, 0, 2)
+        off = s.t - STEP
+        s.wait(0.25)
+        s.seg(f'off{tl:02X}', t0, blk=4, fn=320, mul=2, tl=tl, off=round(off - t0, 6))
+        s.quiet(0, 2, 0.04)
+    return s.done()
+
+
 PARTS = {f.__name__: f for f in (smoke, pitch, indep, alias, level, env_decay, env_scale, env_attack, env_release, wave, rhythm,
                                  tl_edge, channels, mix, rekey, scale_low, bits, rhythm_rom, rhythm_step, rhythm_gate, rhythm_test, edges,
                                  rhythm_off, rekey_ar, test_level, unused_low, unused_high,
-                                 unused_bits, test_fm, test_rhythm, pan, test_hold, test_rate)}
+                                 unused_bits, test_fm, test_rhythm, pan, test_hold, test_rate, damp)}
 
 
-MARKED = ('test_level', 'unused_low', 'unused_high', 'unused_bits', 'test_fm', 'test_rhythm', 'pan', 'test_hold', 'test_rate')        # 頭に marker を置いた譜面
+MARKED = ('test_level', 'unused_low', 'unused_high', 'unused_bits', 'test_fm', 'test_rhythm', 'pan', 'test_hold', 'test_rate', 'damp')        # 頭に marker を置いた譜面
 
 
 def main():

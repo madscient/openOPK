@@ -807,6 +807,31 @@ int main()
 		c.Set({ { 0x12, 0x81 } });
 		Near(Db(c.Run(kRate / 50), 0, 0.02) - Db(v, 0.03, 0.05), 0, 1.5, "KON が 1 のままの書き込みでは打ち直さない");
 	}
+	{
+		// 大きさが半分まで落ちてから、打ち直しで半分に戻るまで。期待値は YM7129 の録音から読んだもの
+		const struct { int blk, mul, ksr, tl; double ms; } damp[] = {
+			{ 1, 15, 0, 0x00, 17.2 }, { 1, 15, 1, 0x00, 9.9 }, { 4, 15, 0, 0x00, 11.5 }, { 4, 15, 1, 0x00, 3.5 },
+			{ 7, 0, 0, 0x00, 9.8 }, { 7, 0, 1, 0x00, 2.2 }, { 4, 15, 0, 0x7f, 11.3 }, { 4, 15, 0, 0x80, 11.4 },
+		};
+		for (const auto& d : damp)
+		{
+			const int ctl = d.ksr << 4 | d.mul;
+			Chip c;
+			c.Set({ { 0x20, 0xff }, { 0x22, d.tl }, { 0x32, 0xf0 }, { 0x42, 0x00 }, { 0x52, d.blk << 5 | 20 }, { 0x62, 0x00 }, { 0x12, 0x80 | ctl } });
+			auto v = c.Run(kRate / 20);
+			const int half = *std::max_element(v.begin(), v.end()) / 2;
+			c.Set({ { 0x12, ctl }, { 0x12, 0x80 | ctl } });
+			v = c.Run(kRate / 25);
+			int from = 0, widest = 0;
+			for (int i = 0; i < static_cast<int>(v.size()); i++)
+				if (std::abs(v[i]) > half)
+				{
+					widest = std::max(widest, i - from);
+					from = i;
+				}
+			Near(widest * 1000.0 / kRate, d.ms, 0.5, "鳴っている途中のキーオンで絞る時間 (ms)");
+		}
+	}
 
 	{
 		// 離している間にモジュレータだけが消え、キャリアは消えない（$42 の下位が 0）。打ち直しの音は、初めて鳴らした音と同じ形になる
