@@ -117,8 +117,9 @@ int main()
 			chip.SetReg(0x84, 2);
 			chip.Mix(v.data(), kCount);
 			Peak(v, l, r);
-			return l == r ? l : -1;
+			return std::abs(l - r) * 20 <= l ? l : -1;     // 左右の大きさは数 % 違う
 		};
+
 		Check(chip.LoadRhythmSample(WaveFile(shaped).path.c_str()), "Init の前に波形を読む");
 		chip.Init(3579545, 48000);
 		Check(play(5) > 8000, "リズムが両側に出る");

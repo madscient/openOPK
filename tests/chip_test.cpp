@@ -5,6 +5,7 @@
 #include "wave_file.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <complex>
 #include <cstdio>
@@ -57,16 +58,21 @@ namespace
 			opk.SetReg(0x01, 0xff);
 		}
 
-		std::vector<int> Run(int count)
+		std::vector<int> Run(int count, int side = 0)
 		{
 			std::vector<FM::Sample> v(static_cast<size_t>(count) * 2, 0);
 			opk.Mix(v.data(), count);
 			std::vector<int> r(count);
 			for (int i = 0; i < count; i++)
-				r[i] = v[i * 2];
+				r[i] = v[i * 2 + side];
 			return r;
 		}
 	};
+
+	int Span(const std::vector<int>& v)
+	{
+		return *std::max_element(v.begin(), v.end()) - *std::min_element(v.begin(), v.end());
+	}
 
 	// 上向きに 0 を横切る点の、最初と最後の間隔から周波数を求める
 	double Hz(const std::vector<int>& v)
@@ -223,8 +229,8 @@ namespace
 			c.Rhythm(w);
 			c.Set({ { 0x01, 0xfe }, { 0x80, 0x50 }, { 0x84, 1 } });
 			const auto off = c.Run(900);
-			Near(*std::max_element(off.begin(), off.end()) - *std::min_element(off.begin(), off.end()), 0, 0, "$01 の bit0 が 0 なら、リズムは鳴らない");
-			c.Set({ { 0x01, 0x01 } });
+			Near(Span(off), 0, 0, "$01 の bit0 が 0 なら、リズムは鳴らない");
+			c.Set({ { 0x01, 0xff } });
 			Same(c.Run(900), Play(w, 5, 300, 290), "$01 の bit0 が 0 の間も、リズムの位置は進む");
 		}
 		{
@@ -325,15 +331,16 @@ namespace
 		double h[4];        // 基音を sin として、cos 2、sin 3、cos 4、sin 5 の、基音に対する大きさ
 	};
 
-	// 1 周は 102.4 標本。50 周ぶんを見る
-	Harmonics Measure(Chip& c)
+	// 見る長さは 50 周ぶん
+	Harmonics Measure(Chip& c, double period = 102.4)
 	{
+		const int count = static_cast<int>(period * 50);
 		c.Run(100);
-		const auto v = c.Run(5120);
+		const auto v = c.Run(count);
 		std::complex<double> x[6];
 		for (int n = 1; n < 6; n++)
-			for (int i = 0; i < 5120; i++)
-				x[n] += static_cast<double>(v[i]) * std::polar(2.0 / 5120, -2 * 3.14159265358979 * n * i / 102.4);
+			for (int i = 0; i < count; i++)
+				x[n] += static_cast<double>(v[i]) * std::polar(2.0 / count, -2 * 3.14159265358979 * n * i / period);
 		Harmonics r{ std::abs(x[1]), {} };
 		const double phase = std::arg(x[1]) + 3.14159265358979 / 2;
 		for (int n = 2; n < 6; n++)
@@ -342,6 +349,18 @@ namespace
 			r.h[n - 2] = n & 1 ? -y.imag() : y.real();
 		}
 		return r;
+	}
+
+	void NearHarmonics(const Harmonics& got, double base, double db, const double (&h)[4], double dbTolerance, double tolerance, const char* name)
+	{
+		char what[160];
+		std::snprintf(what, sizeof what, "%s の大きさ (dB)", name);
+		Near(20 * std::log10(got.level / base), db, dbTolerance, what);
+		for (int i = 0; i < 4; i++)
+		{
+			std::snprintf(what, sizeof what, "%s の %d 倍音", name, i + 2);
+			Near(got.h[i], h[i], tolerance, what);
+		}
 	}
 
 	// 期待値は、正弦波の録音の基音と倍音を直接測った値。録音の極性は返してある。
@@ -355,22 +374,37 @@ namespace
 
 		const struct { unsigned volume; double db, h[4]; } want[] = {
 			{ 0, 0, { 0.1196, -0.1048, -0.0065, 0.0482 } }, { 16, -4.27, { 0.0964, -0.0093, 0.0345, -0.0372 } },
-			{ 32, -7.28, { 0.1255, -0.0789, -0.0043, 0.0426 } }, { 64, -14.12, { 0.1261, -0.0605, -0.0013, 0.0390 } } };
+			{ 32, -7.28, { 0.1255, -0.0789, -0.0043, 0.0426 } }, { 48, -11.22, { 0.1008, 0.0020, 0.0353, -0.0304 } },
+			{ 64, -14.12, { 0.1270, -0.0602, -0.0011, 0.0386 } }, { 80, -17.82, { 0.1030, 0.0096, 0.0354, -0.0256 } } };
 		for (const auto& t : want)
 		{
 			Chip c;
 			c.opk.SetDACCurve(true);
 			c.Set({ { 0x22, t.volume }, { 0x12, 0x81 } });
-			const Harmonics got = Measure(c);
-			char what[80];
-			std::snprintf(what, sizeof what, "DAC の歪みを掛けた正弦波の大きさ (dB)、TL %u", t.volume);
-			Near(20 * std::log10(got.level / base.level), t.db, 0.12, what);
-			for (int i = 0; i < 4; i++)
-			{
-				std::snprintf(what, sizeof what, "DAC の歪みを掛けた正弦波の %d 倍音、TL %u", i + 2, t.volume);
-				Near(got.h[i], t.h[i], 0.009, what);
-			}
+			char name[80];
+			std::snprintf(name, sizeof name, "DAC の歪みを掛けた正弦波、TL %u", t.volume);
+			NearHarmonics(Measure(c), base.level, t.db, t.h, 0.12, 0.009, name);
 		}
+
+		// 期待値は 110Hz の正弦波の録音から
+		const auto test = [&](unsigned value, unsigned volume, double db, const double (&h)[4], double dbTolerance, double tolerance, unsigned side = 0xe0) {
+			Chip c;
+			c.opk.SetDACCurve(true);
+			c.Pitch(2, 320);
+			c.Set({ { 0x50, 0x54 }, { 0x60, 0x00 }, { 0x22, volume }, { 0x70, side }, { 0x00, value }, { 0x12, 0x81 } });
+			char name[80];
+			std::snprintf(name, sizeof name, "$00 = %02X、TL %u の正弦波", value, volume);
+			NearHarmonics(Measure(c, 409.6), base.level, db, h, dbTolerance, tolerance, name);
+		};
+		test(0x00, 0x20, -4.70, { 0.088, -0.067, 0.004, 0.027 }, 0.12, 0.015, 0xa0);
+		test(0x01, 0xff, -12.70, { 0.069, -1.179, -0.093, 1.390 }, 0.2, 0.05);
+		test(0x01, 0x00, -12.70, { 0.069, -1.179, -0.093, 1.390 }, 0.2, 0.05);
+		test(0x01, 0x20, -10.64, { 0.032, -1.181, -0.050, 1.398 }, 0.2, 0.05, 0xa0);
+		test(0x08, 0x00, -1.06, { -0.009, -0.069, -0.052, 0.167 }, 0.25, 0.02);
+		test(0x08, 0x20, -6.73, { -0.128, 0.450, 0.040, 0.176 }, 0.25, 0.02);
+		test(0x08, 0x40, -5.15, { 0.057, 0.038, -0.081, 0.237 }, 0.25, 0.02);
+		test(0x08, 0x80, -5.76, { 0.145, -0.108, -0.002, 0.020 }, 0.25, 0.02);
+		test(0x08, 0x20, -3.86, { -0.125, 0.450, 0.029, 0.164 }, 0.25, 0.02, 0xa0);
 
 		const auto play = [](bool first, bool second) {
 			Chip c;
@@ -385,7 +419,7 @@ namespace
 			worst = std::max(worst, std::fabs(static_cast<double>(both[i]) - a[i] - b[i]));
 		Near(worst, 0, 0, "DAC の歪みは、足す前のチャンネルごとに掛かる");
 
-		// 期待値は、ROM の値の 1 LSB（64）ごとの出力の高さを、番号 6 の録音で測った値。±48 より上は、標本の間に出る平均の値から求めた曲線による
+		// 期待値は、ROM の値の 1 LSB（64）ごとの出力の高さを、番号 6 の録音で測った値。±96 は、標本の間に出る平均の値から求めた
 		const struct { int lsb; double height, tolerance; } steps[] = {
 			{ -96, -8497, 0.02 }, { -48, -3830, 0.01 }, { -27, -2081, 0.01 }, { -21, -1585, 0.01 }, { -13, -939, 0.01 }, { -5, -354, 0.01 },
 			{ 5, 211, 0.01 }, { 13, 564, 0.01 }, { 21, 963, 0.01 }, { 27, 1264, 0.01 }, { 48, 2394, 0.01 }, { 96, 5510, 0.02 } };
@@ -407,9 +441,277 @@ namespace
 		Near(hit(0, 200).back(), hit(0, 127).back(), 300, "8 ビットの範囲を越えた波形の値は、DAC の端で止まる（正の側）");
 		Near(hit(0, -200).back(), hit(0, -128).back(), 1, "8 ビットの範囲を越えた波形の値は、DAC の端で止まる（負の側）");
 		Near(hit(0, 42, 2).back(), 963, 11, "リズムに掛かる DAC の歪みは、音量を掛けた後の値で決まる");
+		{
+			// FM の小さい音の曲線は、単独では測っていない。1 LSB ごとの高さを測ったリズムと同じ曲線で、値が 2 倍の細かさ、大きさが 2.65 倍
+			std::vector<int16_t> sine(kRhythmLength);
+			for (int i = 0; i < kRhythmLength; i++)
+				sine[i] = static_cast<int16_t>(std::lround(1021 * std::sin(i * 3.14159265358979 / 64)));
+			Chip fm, rhythm;
+			fm.opk.SetDACCurve(true);
+			fm.Set({ { 0x22, 96 }, { 0x12, 0x81 } });
+			rhythm.Rhythm(sine);
+			rhythm.opk.SetDACCurve(true);
+			rhythm.Set({ { 0x80, 0x60 }, { 0x84, 1 } });
+			Harmonics same = Measure(rhythm, 384);
+			same.h[0] += 4 / (3 * 3.14159265358979) * (2.68 / 2.61 - 1) / 2;     // 大きさの比は、正の側が 2.68、負の側が 2.61。その差が 2 倍音に出る
+			NearHarmonics(Measure(fm), same.level, -8.46, same.h, 0.1, 0.004, "DAC の歪みを掛けた正弦波、TL 96 を、2 倍の値のリズムと比べたとき");
+		}
 		const auto r = hit(-27, 27);
 		Near(*std::max_element(r.begin(), r.begin() + 140) - *std::min_element(r.begin(), r.begin() + 140), 0, 0, "DAC の歪みを掛けても、リズムは 0 から始まる");
 		Near(r.back(), 1264 + 2081, 34, "波形の始まりが 0 でないときは、始まりと今の値を別々に曲線に通した差が出る");
+	}
+
+	// $01 の bit1・2・4・5 と、番地の写し
+	void SideTest()
+	{
+		std::vector<int16_t> flat(kRhythmLength, 5000);
+		flat[0] = 0;
+		const auto height = [&](unsigned value, int side) {
+			Chip c;
+			c.Rhythm(flat);
+			c.Set({ { 0x01, value }, { 0x80, 0x60 }, { 0x84, 1 } });
+			return static_cast<double>(c.Run(300, side).back());
+		};
+		const double base = height(0xff, 0);
+		const struct { unsigned value; double left, right; } want[] = {
+			{ 0xff, 1.000, 1.036 }, { 0x3f, 1.000, 1.036 }, { 0x01, 1.233, 0.007 }, { 0xc9, 1.233, 0.007 }, { 0x07, 1.299, 0.020 },
+			{ 0x11, 0.927, 0.972 }, { 0x17, 0.983, 0.976 }, { 0x31, 0.928, 1.018 }, { 0xfd, 0.942, 1.020 }, { 0xfb, 0.982, 1.031 }, { 0xef, 1.281, 0.056 } };
+		for (const auto& t : want)
+		{
+			char what[80];
+			std::snprintf(what, sizeof what, "$01 = %02X のリズムの左の大きさ", t.value);
+			Near(height(t.value, 0) / base, t.left, 0.003, what);
+			std::snprintf(what, sizeof what, "$01 = %02X のリズムの右の大きさ", t.value);
+			Near(height(t.value, 1) / base, t.right, 0.003, what);
+		}
+
+		const auto tone = [](unsigned value, unsigned mirror, int side) {
+			Chip c;
+			c.Set({ { 0x01, value }, { mirror, 0xe0 }, { 0x12, 0x81 } });
+			return c.Run(1000, side);
+		};
+		Near(tone(0xff, 0x70, 0) == tone(0x00, 0x70, 0), 1, 0, "$01 は FM の大きさに効かない（左）");
+		Near(tone(0xff, 0x70, 1) == tone(0x00, 0x70, 1), 1, 0, "$01 は FM の大きさに効かない（右）");
+
+		Chip c;
+		c.Set({ { 0x12, 0x81 }, { 0x78, 0x00 } });
+		Near(Span(c.Run(1000)), 0, 0, "$78 は $70 の写し");
+		Near(c.opk.GetReg(0x70), 0, 0, "$78 に書いた値は $70 から読める");
+		c.Set({ { 0x7f, 0xe3 } });
+		Near(c.opk.GetReg(0x77), 0xe3, 0, "$7F は $77 の写し");
+
+		// 左右の片方だけに出すと、両方に出したときより大きい
+		Chip both, one;
+		both.Set({ { 0x12, 0x81 } });
+		one.Set({ { 0x70, 0xc0 }, { 0x12, 0x81 } });
+		Near(20 * std::log10(static_cast<double>(Span(one.Run(1000, 1))) / Span(both.Run(1000, 1))), 2.6, 0.05, "片側だけに出した音は 2.6dB 大きい");
+		Near(Span(one.Run(1000, 0)), 0, 0, "片側だけに出した音は、反対側に出ない");
+	}
+
+	// $00
+	void TestRegister()
+	{
+		{
+			Chip c;
+			c.Set({ { 0x00, 0x01 }, { 0x70, 0x80 } });
+			Near(Span(c.Run(1000)), 0, 0, "$00 の bit0 でも、L/R を切ったチャンネルは鳴らない");
+		}
+		{
+			Chip c;
+			c.Set({ { 0x42, 0x0f }, { 0x12, 0x81 } });
+			c.Run(100);
+			c.Set({ { 0x12, 0x01 } });
+			c.Run(2000);
+			Near(Span(c.Run(1000)), 0, 0, "RR 15 では、すぐに消える");
+			c.Set({ { 0x00, 0x01 } });
+			Near(Span(c.Run(1000)) > 8000, 1, 0, "$00 の bit0 で、キーオフの後に消えたオペレータも最大の大きさで鳴る");
+		}
+		// bit1。速さ 42 までのエンベロープは止まり、46 は 2 標本に 1 段、それより速いものは変わらない
+		const auto fall = [](unsigned dr, unsigned value) {
+			Chip c;
+			c.Set({ { 0x00, value }, { 0x32, 0xf0 | dr }, { 0x42, 0xf0 }, { 0x12, 0x81 } });
+			c.Run(20);
+			const auto v = c.Run(410);
+			return Db(v, 0, 205.0 / kRate) - Db(v, 205.0 / kRate, 410.0 / kRate);
+		};
+		Near(fall(10, 0), 205 * 0.1875 * 0.1875, 0.6, "DR 10 の速さ");
+		Near(fall(10, 2), 0, 0.02, "$00 の bit1 で、DR 10 は止まる");
+		Near(fall(5, 2), 0, 0.02, "$00 の bit1 で、DR 5 は止まる");
+		Near(fall(11, 2) / fall(11, 0), 1.33, 0.06, "$00 の bit1 で、DR 11 は 1.33 倍の速さになる");
+		Near(fall(12, 2) / fall(12, 0), 1, 0.02, "$00 の bit1 で、DR 12 の速さは変わらない");
+		for (unsigned ar : { 9u, 15u })
+		{
+			Chip c;
+			c.Set({ { 0x00, 2 }, { 0x32, ar << 4 }, { 0x12, 0x81 } });
+			const int during = Span(c.Run(2800));
+			c.Set({ { 0x00, 0 } });
+			Near(during > 1000, ar == 15, 0, "$00 の bit1 の間のキーオンは、AR 15 なら鳴り、AR 9 では鳴らない");
+			Near(Span(c.Run(2800)) > 1000, 1, 0, "$00 の bit1 を戻すと、AR 9 も鳴る");
+		}
+		{
+			Chip c;
+			c.Set({ { 0x12, 0x81 } });
+			c.Run(1000);
+			c.Set({ { 0x00, 4 } });
+			c.Run(10);
+			Near(Span(c.Run(1000)), 0, 0, "$00 の bit2 の間は、位相が動かない");
+			c.Set({ { 0x00, 0 } });
+			const auto v = c.Run(80);
+			Near(static_cast<double>(std::max_element(v.begin(), v.end()) - v.begin()), 25, 2, "$00 の bit2 を戻すと、位相 0 から続く");
+		}
+		{
+			Chip c;
+			c.Set({ { 0x00, 8 } });
+			const auto l = c.Run(100), r = c.Run(100, 1);
+			Near(l.back(), -31100, 1000, "$00 の bit3 の間は、鳴っていなくても直流が出る");
+			Near(l.back() - r.back(), 0, 0, "その直流は左右で同じ");
+		}
+
+		// ビブラート。段の並びは 0 から
+		const double shape[] = { 0, 5.4, 13.4, 5.4, 0, -5.4, -13.5, -5.4 };
+		const auto vibrato = [](Chip& c) {
+			std::array<double, 8> r{};
+			for (double& x : r)
+				x = 1200 * std::log2(Hz(c.Run(1024)) / 2184.8);
+			return r;
+		};
+		const auto start = [](Chip& c) {
+			c.Pitch(6, 320);
+			c.Set({ { 0x12, 0xc1 } });
+			c.Run(3500);
+		};
+		for (unsigned value : { 0x10u, 0x12u })
+		{
+			Chip c;
+			start(c);
+			c.Set({ { 0x00, value } });
+			for (double x : vibrato(c))
+				Near(x, 0, 0.5, "$00 の bit4 の間は、ビブラートのずれが 0");
+			c.Run(777);
+			c.Set({ { 0x00, 0 } });
+			const auto got = vibrato(c);
+			for (int i = 0; i < 8; i++)
+				Near(got[i], shape[i], 0.5, "$00 の bit4 を戻すと、ビブラートは 0 から始まる");
+		}
+		{
+			// 位置が 1 標本ごとに進むので、音程の平均は動かず、音の周波数から標本化周波数の 1/8 だけ離れた所に線が出る。
+			// 線の大きさは、位相を 10 ビットに丸めるために、立てた時の位相の端数で数 dB 変わる。録音の値はそのうちの 1 回
+			double power[2] = {};
+			for (int k = 0; k < 16; k++)
+			{
+				Chip c;
+				c.Pitch(7, 324);
+				c.Set({ { 0x12, 0xc1 } });
+				c.Run(3000 + 137 * k);
+				c.Set({ { 0x00, 2 } });
+				const auto v = c.Run(4096);
+				const auto line = [&](int n) {
+					std::complex<double> x;
+					for (int i = 0; i < 4096; i++)
+						x += static_cast<double>(v[i]) * std::polar(1.0, -2 * 3.14159265358979 * n * i / 1024);
+					return std::norm(x);
+				};
+				power[0] += line(81 + 128) / line(81) / 16;
+				power[1] += line(128 - 81) / line(81) / 16;
+			}
+			Near(10 * std::log10(power[0]), -54.5, 4, "$00 の bit1 の間のビブラートの線（上）");
+			Near(10 * std::log10(power[1]), -54.5, 4, "$00 の bit1 の間のビブラートの線（下）");
+
+			// 段の中の位置は、普段どおり進み続ける。替わり目が 1024 標本の倍数に来るので、そこで切ると 1 つの段だけが入る
+			Chip d;
+			start(d);
+			d.Set({ { 0x00, 2 } });
+			d.Run(1500);
+			d.Set({ { 0x00, 0 } });
+			d.Run(5 * 1024 - 5000 + 1024 - 1);
+			const auto got = vibrato(d);
+			double best = 99;
+			for (int s = 0; s < 8; s++)
+			{
+				double worst = 0;
+				for (int i = 0; i < 8; i++)
+					worst = std::max(worst, std::fabs(got[i] - shape[(i + s) % 8]));
+				best = std::min(best, worst);
+			}
+			Near(best, 0, 0.5, "$00 の bit1 の間も、ビブラートの段の替わり目は動かない");
+		}
+	}
+
+	// $00 の bit5
+	void TestRhythmRegister()
+	{
+		const auto w = Noise();
+		// キーオンの前に立てたときに読まれる位置。i 番目の標本の、i の下位 8 ビットはそのまま、残りは固定された 3 ビットを飛ばして上に入る。
+		// 桁上がりの直後だけは、桁上がりが通った所が 0 で読まれる
+		const auto place = [](int i) {
+			const auto at = [](int i) { return (i & 255) | (i >> 8 & 3) << 10 | (i >> 8 & 4) << 11 | 0x1300; };
+			return i & 255 ? at(i) : at(i - 1) + 1;
+		};
+		const auto stuck = [&](int n, int from, int count) {
+			std::vector<double> r;
+			for (int i = from; i < from + count; i++)
+				r.push_back((i ? w[(kRhythm[n].begin + place(i % 2048)) % kRhythmLength] : w[kRhythm[n].begin]) - w[kRhythm[n].begin]);
+			return r;
+		};
+		for (int n : { 0, 1, 4, 5 })
+		{
+			Chip c;
+			c.Rhythm(w);
+			c.Set({ { 0x00, 0x20 }, { 0x80, static_cast<unsigned>(n) << 4 }, { 0x84, 1 } });
+			auto want = stuck(n, 0, 2600);
+			want[0] = want[2048] = NAN;      // 一周した所の 1 標本は確かめていない
+			Same(c.Run(2600 * 3), want, "$00 の bit5 を立ててからキーオンした音は、位置が飛び、段が下がらず、終わらない");
+		}
+		{
+			Chip c;
+			c.Rhythm(w);
+			c.Set({ { 0x00, 0x20 }, { 0x80, 0x60 }, { 0x84, 1 } });
+			c.Run(2048 * 3 + 100);
+			Near(Span(c.Run(3000)), 0, 0, "$00 の bit5 を立ててからキーオンした番号 6 は、一周で止まる");
+		}
+		{
+			Chip c;
+			c.Rhythm(w);
+			c.Set({ { 0x80, 0x50 }, { 0x84, 1 } });
+			c.Run(3300);
+			c.Set({ { 0x00, 0x20 } });
+			Same(c.Run(9000), [&] {
+				auto v = Play(w, 5, 1100, 2900, 1);
+				for (int i = 0; i < 2900; i++)
+					v[i] = (w[1100 + i] - w[0]) * Level(1);
+				return v;
+			}(), "鳴っている途中で $00 の bit5 を立てると、位置は普段どおり進み、段だけが止まる");
+			c.Set({ { 0x84, 0 } });
+			c.Run(96 * 8);
+			Near(Span(c.Run(5000)) > 5000, 1, 0, "$00 の bit5 の間は、キーオフしても消えない");
+			c.Set({ { 0x00, 0 } });
+			c.Run(96 * 7);
+			Near(Span(c.Run(3000)), 0, 0, "$00 の bit5 を戻すと、キーオフの後の段が進む");
+		}
+		{
+			Chip c;
+			c.Rhythm(w);
+			c.Set({ { 0x80, 0x10 }, { 0x84, 1 } });
+			c.Run(900);
+			c.Set({ { 0x00, 0x20 }, { 0x80, 0x30 } });
+			const auto v = c.Run(600);       // 段が変わる手前まで
+			Chip d;     // 同じ時刻に番号 3 で鳴らし始めた音
+			d.Rhythm(w);
+			d.Set({ { 0x80, 0x30 }, { 0x84, 1 } });
+			d.Run(900);
+			Near(v == d.Run(600), 1, 0, "$00 の bit5 の間は、番号を替えても標本が余分に進まない");
+		}
+		{
+			// リズムの値は、FM の 2 倍の細かさで同じ DAC に入り、2.65 倍の大きさで出る。TL 32 の 2 倍の振れ幅の正弦波は、TL 32 の FM と同じ倍音になる
+			std::vector<int16_t> sine(kRhythmLength);
+			for (int i = 0; i < kRhythmLength; i++)
+				sine[i] = static_cast<int16_t>(std::lround(4085 * std::sin(i * 3.14159265358979 / 64)));
+			Chip c, plain;
+			plain.Set({ { 0x12, 0x81 } });
+			c.Rhythm(sine);
+			c.Set({ { 0x00, 0x08 }, { 0x80, 0x60 }, { 0x84, 1 } });
+			NearHarmonics(Measure(c, 384), Measure(plain).level, -6.73 + 8.46, { -0.128, 0.450, 0.040, 0.176 }, 0.3, 0.03, "$00 = 08 のリズムの正弦波");
+		}
 	}
 }
 
@@ -536,6 +838,9 @@ int main()
 	}
 	RhythmTest();
 	CurveTest();
+	SideTest();
+	TestRegister();
+	TestRhythmRegister();
 
 	// キーオンから 2664 標本目以降の 24 標本
 	Chaos(6, { -1148, -2867, 1244, -45, -2867, 2842, 1321, 2804, 2812, -2551, -2889, 1672,

@@ -21,8 +21,10 @@ def read(path):
         return x, w.getframerate()
 
 
-# take.py は録音を始めて 1 秒後に鳴らす。録音の口が動き出す時刻を足した実績は 0.85〜0.94 秒。譜面の音の間隔（0.4 秒以上）より狭くする
+# take.py は録音を始めて 1 秒後に鳴らす。録音の口が動き出す時刻を足した実績は 0.84〜0.94 秒で、まれに 0.36 秒まで早まる。
+# 目印の音を置いた譜面（score.MARKED）は広く探す。ほかは、譜面の音の間隔（0.4 秒以上）より狭くする
 TAKE_OFFSET = range(780, 1060)
+TAKE_OFFSET_MARKED = range(200, 1060)
 
 
 def db(v):
@@ -36,7 +38,7 @@ class Take:
         self.st, self.fs = read(path)
         self.st = self.st - self.st.mean(axis=0)
         self.x = self.st.mean(axis=1)
-        self.ofs = self.align(TAKE_OFFSET if Path(path).with_suffix('.json').exists() else range(0, 1500))
+        self.ofs = self.align((TAKE_OFFSET_MARKED if part in score.MARKED else TAKE_OFFSET) if Path(path).with_suffix('.json').exists() else range(0, 1500))
         n0 = int((self.ofs + 0.1) * self.fs)
         self.noise = np.sqrt(np.mean(self.x[max(0, n0):n0 + int(0.4 * self.fs)] ** 2))
         self.clip = int(np.sum(np.abs(self.st) >= 32767 / 32768))
@@ -72,7 +74,7 @@ class Take:
                 trigger = v
         gate, edge = (gate - gate.mean()) / gate.std(), (edge - edge.mean()) / edge.std()
         best = max((k for k in reach if k < max(1, n - len(gate) + 1500)),
-                   key=lambda k: float((np.dot(e[k:k + len(gate)], gate[:len(e) - k]) if len(reach) > 400 else 0) + np.dot(rise[k:k + len(edge)], edge[:len(e) - k])))
+                   key=lambda k: float((np.dot(e[k:k + len(gate)], gate[:len(e) - k]) if len(reach) > 1000 else 0) + np.dot(rise[k:k + len(edge)], edge[:len(e) - k])))
         return best / 1000
 
     def cut(self, s, head=0.03, tail=0.01, ch=None):

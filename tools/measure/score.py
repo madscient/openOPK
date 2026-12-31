@@ -674,9 +674,377 @@ def rekey_ar():
     return s.done()
 
 
+def marker(s):
+    """同じ間隔の音だけの譜面は、録音の頭合わせが 1 音ずれた所にも合う。離れた 1 音を先に置く"""
+    s.w((0x80, 0x10), (0x84, 0x0E), (0x84, 0x0F))
+    s.wait(0.6)
+
+
+def test_level():
+    """$01 の bit1・bit2・bit4・bit5 の 16 通りで、リズムの大きさ。番号 1 と、大きい標本の多い番号 0"""
+    s = Score()
+    s.w((0x01, 0xFF), *((0x80 + c, 0x0F) for c in range(4)), (0x84, 0x0E))
+    s.wait(1.7)
+    marker(s)
+    for take in range(2):
+        for n in range(16):
+            v = 0xC9 | (n & 1) << 1 | (n & 2) << 1 | (n & 4) << 2 | (n & 8) << 2
+            s.w((0x01, v))
+            for number, sec in ((0x10, 0.125), (0x80, 0.055)):
+                s.w((0x80, number), (0x84, 0x0E))
+                t0 = s.t
+                s.w((0x84, 0x0F))
+                s.wait(sec)
+                s.seg(f'n{number >> 4 & 7}_{v:02X}_{take}', t0, value=v)
+    s.w((0x01, 0xFF))
+    return s.done()
+
+
+UNUSED = (0x00, *range(0x02, 0x10), *range(0x78, 0x80), *range(0x85, 0x100))
+
+
+def unused(addresses):
+    """FM とリズムを鳴らしながら、1 つの番地に 0xFF を書き、0 に戻す。番地ごとに音を作り直す"""
+    s = Score()
+    s.w((0x01, 0xFF), *((0x80 + c, 0x0F) for c in range(4)), (0x84, 0x0E))
+    s.wait(1.7)
+    marker(s)
+    for r, values in addresses:
+        s.op(0, MOD, tl=0x40, mul=2)
+        s.op(0, CAR, tl=0x10)
+        s.ctl(0, fb=4)
+        s.freq(0, 4, 320)
+        s.w((0x01, 0xFF), (0x80, 0x00), (0x84, 0x0E))
+        t0 = s.t
+        s.key(0, 1)
+        s.wait(0.06)
+        for v in values:
+            high = v if r == 0x84 else 0
+            if not high:
+                s.w((r, v))
+            s.wait(0.03)
+            s.w((0x84, high | 0x0E), (0x84, high | 0x0F))
+            s.wait(0.04)
+        s.w((r, 0))
+        s.wait(0.05)
+        s.seg(f'r{r:02X}', t0, reg=r)
+        s.quiet(0, gap=0.03)
+    return s.done()
+
+
+def unused_low():
+    """使われていない番地の前半（$00〜$BF）に、1 つずつ 0xFF を書く"""
+    return unused([(r, (0xFF,)) for r in UNUSED if r < 0xC0])
+
+
+def unused_high():
+    """使われていない番地の後半（$C0〜$FF）と、$84 の上位 4 ビット"""
+    return unused([(r, (0xFF,)) for r in UNUSED if r >= 0xC0] + [(0x84, (0xF0,))])
+
+
+def unused_bits():
+    """使われていない番地のうち、音を変えた 2 つ（$00、$78）に、1 ビットずつ書く。ch0 は変調の付いた音、ch3 は正弦波"""
+    s = Score()
+    s.w((0x01, 0xFF), *((0x80 + c, 0x0F) for c in range(4)), (0x84, 0x0E))
+    s.wait(1.7)
+    marker(s)
+    for r in (0x00, 0x78):
+        for v in (0x00, *(1 << b for b in range(8)), 0xFF):
+            s.op(0, MOD, tl=0x40, mul=2)
+            s.op(0, CAR, tl=0x20)
+            s.ctl(0, fb=4)
+            s.freq(0, 4, 320)
+            s.op(3, MOD, tl=0xFF)
+            s.op(3, CAR, tl=0x28)
+            s.ctl(3)
+            s.freq(3, 4, 480)
+            s.w((0x80, 0x00), (0x84, 0x0E))
+            t0 = s.t
+            s.key(0, 1)
+            s.key(3, 1)
+            s.wait(0.08)
+            s.w((r, v))
+            s.wait(0.1)
+            s.w((0x84, 0x0F))
+            s.wait(0.05)
+            s.w((r, 0))
+            s.wait(0.1)
+            s.seg(f'r{r:02X}_{v:02X}', t0, reg=r, value=v)
+            s.quiet(3, gap=0)
+            s.quiet(0, gap=0.05)
+    return s.done()
+
+
+def test_fm():
+    """$00 の各ビットが FM に何をするか。減衰とビブラート、立ち上がり、低い正弦波、鳴っていないチャンネル"""
+    s = Score()
+    s.w((0x01, 0xFF), *((0x80 + c, 0x0F) for c in range(4)), (0x84, 0x0E))
+    s.wait(1.7)
+    marker(s)
+    bits = [0, *(1 << b for b in range(8))]
+
+    def voice(ch=0, blk=4, fn=320, tl=0x10, mtl=0xFF, dr=0, ar=15, vib=0, mul=1, fb=0, pan=3, mmul=1, ws=0, mws=0):
+        s.op(ch, MOD, tl=mtl, mul=mmul, ws=mws)
+        s.op(ch, CAR, tl=tl, dr=dr, sl=15 if dr else 0, ar=ar, vib=vib, mul=mul, ws=ws)
+        s.ctl(ch, fb=fb, pan=pan)
+        s.freq(ch, blk, fn)
+
+    def probe(name, v, before, during, after, key=True, late_key=False, ch=0, vib=0, mul=1, ws=0):
+        t0 = s.t
+        if key and not late_key:
+            s.key(ch, 1, vib=vib, mul=mul, ws=ws)
+        s.wait(before)
+        s.w((0x00, v))
+        if late_key:
+            s.key(ch, 1, vib=vib, mul=mul, ws=ws)
+        s.wait(during)
+        s.w((0x00, 0))
+        s.wait(after)
+        s.seg(name, t0, value=v, at=before)
+        s.quiet(ch, gap=0.04)
+
+    for v in bits:
+        voice(tl=0x10, dr=5, vib=1)
+        probe(f'vib_{v:02X}', v, 0.1, 0.3, 0.1, vib=1)
+    for v in bits:
+        voice(tl=0x10, ar=5)
+        probe(f'atk_{v:02X}', v, 0.02, 0.12, 0.08, late_key=True)
+    # bit3 と bit0。110Hz の正弦波を、音量と波形を替えて
+    for v in (0x08, 0x01):
+        for name, kw in (('t00', dict(tl=0)), ('t20', dict(tl=0x20)), ('t40', dict(tl=0x40)), ('t80', dict(tl=0x80)), ('tFF', dict(tl=0xFF)),
+                         ('half', dict(tl=0x20, ws=1)), ('left', dict(tl=0x20, pan=1)), ('off', dict(tl=0x20, pan=0)), ('mod', dict(tl=0x20, mtl=0x20)), ('fb', dict(tl=0x20, mtl=0x20, fb=6))):
+            voice(blk=2, fn=258, **kw)
+            probe(f'b{v}_{name}', v, 0.08, 0.1, 0.06, ws=kw.get('ws', 0))
+        voice(blk=2, fn=258, tl=0x20)
+        probe(f'b{v}_idle', v, 0.08, 0.1, 0.06, key=False)
+    # ほかのチャンネルが加わると直流がどう変わるか
+    for n in range(1, 8):
+        voice(ch=n, blk=2, fn=258, tl=0x20, pan=3)
+        probe(f'b8_on{n}', 0x08, 0.04, 0.06, 0.06, key=False, ch=n)
+    # 写しの番地：$78〜$7F
+    for n in range(8):
+        voice(ch=n, tl=0x18)
+        t0 = s.t
+        s.key(n, 1)
+        for v in (None, 0x00, 0x20, 0x40, 0xE0):
+            if v is not None:
+                s.w((0x78 + n, v))
+            s.wait(0.04)
+        s.seg(f'copy{n}', t0, ch=n)
+        s.quiet(n, gap=0.04)
+    return s.done()
+
+
+def test_rhythm():
+    """$00 の各ビットがリズムに何をするか。鳴っている途中、キーオンの前、キーオフの後、遅い速さ"""
+    s = Score()
+    s.w((0x01, 0xFF), *((0x80 + c, 0x0F) for c in range(4)), (0x84, 0x0E))
+    s.wait(1.7)
+    marker(s)
+    bits = [0, *(1 << b for b in range(8))]
+    for v in bits:
+        s.w((0x80, 0x50), (0x84, 0x0E))
+        t0 = s.t
+        s.w((0x84, 0x0F))
+        s.wait(0.1)
+        s.w((0x00, v))
+        s.wait(0.15)
+        s.w((0x00, 0))
+        s.wait(0.25)
+        s.seg(f'mid_{v:02X}', t0, value=v)
+    for v in bits:
+        s.w((0x80, 0x10), (0x84, 0x0E), (0x00, v))
+        t0 = s.t
+        s.w((0x84, 0x0F))
+        s.wait(0.16)
+        s.w((0x00, 0))
+        s.wait(0.06)
+        s.seg(f'on_{v:02X}', t0, value=v)
+    for v in bits:
+        s.w((0x80, 0x50), (0x84, 0x0E))
+        t0 = s.t
+        s.w((0x84, 0x0F))
+        s.wait(0.08)
+        s.w((0x00, v), (0x84, 0x0E))
+        s.wait(0.05)
+        s.w((0x00, 0))
+        s.wait(0.04)
+        s.seg(f'off_{v:02X}', t0, value=v)
+    # bit5 を立てたまま、番号と速さを替える
+    for number in (0x60, 0xE0, 0x00, 0x80, 0x90, 0x40, 0x50):
+        s.w((0x80, number), (0x84, 0x0E), (0x00, 0x20))
+        t0 = s.t
+        s.w((0x84, 0x0F))
+        s.wait(0.3)
+        s.seg(f'b20_{number:02X}', t0, value=0x20, number=number)
+        s.w((0x84, 0x0E))
+        s.wait(0.05)
+        s.w((0x00, 0))
+        s.wait(0.05)
+    return s.done()
+
+
+def pan():
+    """左右の片方だけに出したときの大きさ。FM は 110Hz の正弦波を音量ごとに、リズムは $01 の bit4 を 0 にして番号 6 を通しで"""
+    s = Score()
+    s.w((0x01, 0xFF), *((0x80 + c, 0x0F) for c in range(4)), (0x84, 0x0E))
+    s.wait(1.7)
+    marker(s)
+    for tl in (0x00, 0x08, 0x10, 0x20, 0x30, 0x40, 0x50):
+        s.op(0, MOD, tl=0xFF)
+        s.op(0, CAR, tl=tl)
+        s.freq(0, 2, 258)
+        s.ctl(0, pan=3)
+        t0 = s.t
+        s.key(0, 1)
+        s.wait(0.12)
+        for v in (1, 2, 3):
+            s.ctl(0, pan=v)
+            s.wait(0.12)
+        s.seg(f'fm{tl:02X}', t0, vol=tl)
+        s.quiet(0, gap=0.05)
+    # 重ねたときも、チャンネルごとに掛かるか
+    for n, v in ((0, 3), (1, 3), (0, 1), (1, 1), (1, 2)):
+        for ch in (0, 1):
+            s.op(ch, MOD, tl=0xFF)
+            s.op(ch, CAR, tl=0x10)
+            s.freq(ch, 2 + ch, 258 + 40 * ch)
+            s.ctl(ch, pan=3 if ch == 0 else v)
+        t0 = s.t
+        s.key(0, 1)
+        if n:
+            s.key(1, 1)
+        s.wait(0.15)
+        s.seg(f'two{n}_{v}', t0)
+        s.quiet(1, gap=0)
+        s.quiet(0, gap=0.05)
+    for v in (0xEF, 0xFF, 0xEF, 0xFF):
+        s.w((0x01, v), (0x80, 0x60), (0x84, 0x0E))
+        t0 = s.t
+        s.w((0x84, 0x0F))
+        s.wait(0.95)
+        s.seg(f'rom{v:02X}', t0, value=v)
+    return s.done()
+
+
+def test_hold():
+    """$00 の bit1・bit4 を立てる長さを変えて、ビブラートがどこから続くか。bit1 の間のキーオン、bit5 と鳴り終わった音"""
+    s = Score()
+    s.w((0x01, 0xFF), *((0x80 + c, 0x0F) for c in range(4)), (0x84, 0x0E))
+    s.wait(1.7)
+    marker(s)
+    s.op(0, MOD, tl=0xFF)
+    s.op(0, CAR, tl=0x10, vib=1)
+    s.ctl(0)
+    s.freq(0, 4, 320)
+    s.key(0, 1, vib=1)
+    s.wait(0.2)
+    for v in (0x10, 0x02):
+        for sec in (0.001, 0.003, 0.006, 0.0125, 0.025, 0.05, 0.1, 0.2):
+            t0 = s.t
+            s.wait(0.17)
+            s.w((0x00, v))
+            s.wait(sec)
+            s.w((0x00, 0))
+            s.wait(0.17)
+            s.seg(f'v{v:02X}_{round(sec * 10000)}', t0, value=v, hold=sec)
+    s.quiet(0, gap=0.1)
+    for ar in (15, 9):
+        for again in (0, 1):
+            s.op(0, MOD, tl=0xFF)
+            s.op(0, CAR, tl=0x10, ar=ar)
+            s.ctl(0)
+            s.freq(0, 4, 320)
+            t0 = s.t
+            if again:
+                s.key(0, 1)
+                s.wait(0.06)
+                s.key(0, 0)
+            s.w((0x00, 0x02))
+            s.key(0, 1)
+            s.wait(0.05)
+            s.w((0x00, 0))
+            s.wait(0.08)
+            s.seg(f'on_ar{ar}_{again}', t0)
+            s.quiet(0, gap=0.05)
+    # 鳴り終わった音：キーオンのまま、キーオフの後。鳴っている途中で、立てる・戻す・立てるを繰り返す
+    s.w((0x80, 0x10), (0x84, 0x0E))
+    t0 = s.t
+    s.w((0x84, 0x0F))
+    s.wait(0.16)
+    s.w((0x00, 0x20))
+    s.wait(0.06)
+    s.w((0x00, 0))
+    s.wait(0.06)
+    s.w((0x84, 0x0E))
+    s.wait(0.04)
+    s.w((0x00, 0x20))
+    s.wait(0.06)
+    s.w((0x00, 0))
+    s.wait(0.04)
+    s.seg('ended', t0)
+    s.w((0x80, 0x60), (0x84, 0x0E), (0x00, 0x20))
+    t0 = s.t
+    s.w((0x84, 0x0F))
+    for v in (0, 0x20, 0, 0x20):
+        s.wait(0.05)
+        s.w((0x00, v))
+    s.wait(0.05)
+    s.w((0x80, 0x50))
+    s.wait(0.05)
+    s.w((0x00, 0))
+    s.wait(0.05)
+    s.seg('again', t0)
+    s.w((0x84, 0x0E))
+    s.wait(0.05)
+    return s.done()
+
+
+def test_rate():
+    """$00 の bit1 の間に、どの速さのエンベロープが進むか。高い音のビブラートを bit4・bit1・両方・なしで"""
+    s = Score()
+    s.w((0x01, 0xFF), *((0x80 + c, 0x0F) for c in range(4)), (0x84, 0x0E))
+    s.wait(1.7)
+    marker(s)
+    s.op(0, MOD, tl=0xFF)
+    s.op(0, CAR, tl=0x10, vib=1)
+    s.ctl(0)
+    s.freq(0, 7, 324)
+    s.key(0, 1, vib=1)
+    s.wait(0.05)
+    for v in (0x10, 0x02, 0x12):
+        t0 = s.t
+        s.w((0x00, v))
+        s.wait(0.4)
+        s.w((0x00, 0))
+        s.wait(0.05)
+        s.seg(f'high_{v:02X}', t0, value=v)
+    s.quiet(0, gap=0.05)
+    for name, rates in (('ar', (10, 11, 12, 13, 14)), ('dr', (10, 11, 12, 13, 14))):
+        for r in rates:
+            for v in (0, 0x02):
+                s.op(0, MOD, tl=0xFF)
+                s.op(0, CAR, tl=0x10, ar=r if name == 'ar' else 15, dr=r if name == 'dr' else 0, sl=15 if name == 'dr' else 0)
+                s.ctl(0)
+                s.freq(0, 4, 320)
+                t0 = s.t
+                s.w((0x00, v))
+                s.key(0, 1)
+                s.wait(0.05)
+                s.w((0x00, 0))
+                s.wait(0.05)
+                s.seg(f'{name}{r}_{v:02X}', t0, rate=r, value=v)
+                s.quiet(0, gap=0.04)
+    return s.done()
+
+
 PARTS = {f.__name__: f for f in (smoke, pitch, indep, alias, level, env_decay, env_scale, env_attack, env_release, wave, rhythm,
                                  tl_edge, channels, mix, rekey, scale_low, bits, rhythm_rom, rhythm_step, rhythm_gate, rhythm_test, edges,
-                                 rhythm_off, rekey_ar)}
+                                 rhythm_off, rekey_ar, test_level, unused_low, unused_high,
+                                 unused_bits, test_fm, test_rhythm, pan, test_hold, test_rate)}
+
+
+MARKED = ('test_level', 'unused_low', 'unused_high', 'unused_bits', 'test_fm', 'test_rhythm', 'pan', 'test_hold', 'test_rate')        # 頭に marker を置いた譜面
 
 
 def main():
