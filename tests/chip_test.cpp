@@ -735,6 +735,37 @@ int main()
 		Near(Hz(c.Run(kRate)), 341.4, 0.1, "連動が 0 のとき、$50 への書き込みはキャリアに効かない");
 	}
 	{
+		// C は離しても鳴り続け、M は離すと消える音。M が消えた後の波形は、初めから M の無い音と同じ正弦波
+		Chip c, sine;
+		c.Set({ { 0x20, 0x30 }, { 0x40, 0xfb } });
+		for (Chip* p : { &c, &sine })
+		{
+			p->Set({ { 0x12, 0x81 } });
+			p->Run(kRate / 20);
+			p->Set({ { 0x12, 0x01 } });
+			p->Run(kRate / 20);
+		}
+		c.Set({ { 0x10, 0x81 } });
+		std::vector<int> v = c.Run(kRate / 10);
+		const std::vector<int> want = sine.Run(kRate / 10);
+		Near(Span(want) > 1000, true, 0, "C は離した後も鳴り続けている");
+		for (size_t i = 0; i < v.size(); i++)
+			v[i] = std::abs(v[i] - want[i]);
+		Near(*std::max_element(v.begin(), v.end()), 0, 0, "M の $1x の bit7 を立てても、M は始まらない");
+	}
+	// 鳴っている間に $52 と $62 を片方ずつ書く。期待値は YM7129 の録音から読んだ周波数
+	for (const unsigned link : { 0x80u, 0x00u })
+		for (const bool high : { true, false })
+		{
+			Chip c;
+			c.Set({ { 0x70, link | 0x60 }, { 0x12, 0x81 } });
+			c.Run(kRate / 10);
+			c.Set({ { high ? 0x52u : 0x62u, high ? 0xacu : 0xf0u } });
+			Near(Hz(c.Run(kRate / 2)), high ? 655.44 : 571.80, 0.1, "$5x と $6x は、もう片方を待たずに効く");
+			c.Set({ { high ? 0x62u : 0x52u, high ? 0xf0u : 0xacu } });
+			Near(Hz(c.Run(kRate / 2)), 706.64, 0.1, "$5x と $6x は、どちらを先に書いても同じ音程になる");
+		}
+	{
 		Chip c;
 		c.Set({ { 0x12, 0x81 } });
 		const double full = Db(c.Run(kRate / 10), 0.02, 0.1);

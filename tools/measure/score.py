@@ -1087,13 +1087,180 @@ def damp():
     return s.done()
 
 
+def low_bits():
+    """$6x の下位 4 ビットが、変調の効いた音を変えるか（つなぎ方が替わるか）。nomod は、M の変調が消えたときに違いが見えるかの確かめ"""
+    s = Score()
+    s.w((0x01, 0xFF), *((0x80 + c, 0x0F) for c in range(4)), (0x84, 0x0E))
+    s.wait(1.7)
+    marker(s)
+
+    def note(name, m=0, c=0, link=0, mtl=0x40, vib=0, sec=0.12):
+        s.op(0, MOD, tl=mtl, mul=2, dr=3, sl=15)
+        s.op(0, CAR, tl=0x10, dr=4, sl=15, vib=vib)
+        s.ctl(0, link=link, fb=4)
+        for op, low in ((MOD, m), (CAR, c)):
+            s.freq(0, 4, 320, low, op)
+        t0 = s.t
+        s.key(0, 1, vib=vib)
+        s.wait(sec)
+        s.seg(name, t0, blk=4, fn=320, mul=1)
+        s.quiet(0, gap=0.04)
+
+    for i in range(2):
+        note(f'zero_{i}')
+        for v in (1, 2, 4, 8, 15):
+            note(f'm{v}_{i}', m=v)
+            note(f'c{v}_{i}', c=v)
+            note(f'both{v}_{i}', c=v, link=1)
+        note(f'nomod_{i}', mtl=0xFF)
+    for name, m, c in (('zero', 0, 0), ('m15', 15, 0), ('c15', 0, 15)):
+        note(f'vib_{name}', m, c, vib=1, sec=0.2)
+    return s.done()
+
+
+def write_order():
+    """$5x（BLK と F-number の上位）と $6x（下位）が、どちらを書いた時に効くか。鳴っている間に片方ずつ書く。区間の名前の末尾は、書いた数"""
+    s = Score()
+    s.w((0x01, 0xFF), *((0x80 + c, 0x0F) for c in range(4)), (0x84, 0x0E))
+    s.wait(1.7)
+    marker(s)
+    old, new = (4, 320), (5, 207)       # 途中の組み合わせがどれも別の音程になる
+
+    def write(op, which, blk, fn):
+        s.w((0x50 + op, blk << 5 | fn >> 4) if which == 'h' else (0x60 + op, (fn & 15) << 4))
+
+    def live(name, link, op, order, mtl):
+        s.op(0, MOD, tl=mtl)
+        s.op(0, CAR, tl=0x10)
+        s.ctl(0, link=link)
+        for o in (MOD, CAR):
+            s.freq(0, *old, op=o)
+        t0 = s.t
+        s.key(0, 1)
+        s.wait(0.12)
+        s.seg(f'{name}_{order}_0', t0)
+        for i, which in enumerate(order, 1):
+            t0 = s.t
+            write(op, which, *new)
+            s.wait(0.12)
+            s.seg(f'{name}_{order}_{i}', t0)
+        s.quiet(0)
+
+    for order in ('hl', 'lh'):
+        live('link1', 1, CAR, order, 0xFF)
+        live('link0', 0, CAR, order, 0xFF)
+        live('mod', 0, MOD, order, 0x50)
+        # 鳴らす前に書く順番
+        s.op(0, MOD, tl=0xFF)
+        s.op(0, CAR, tl=0x10)
+        s.ctl(0)
+        s.freq(0, *old)
+        for which in order:
+            write(CAR, which, *new)
+        t0 = s.t
+        s.key(0, 1)
+        s.wait(0.12)
+        s.seg(f'before_{order}', t0)
+        s.quiet(0)
+    return s.done()
+
+
+def link0_bits():
+    """M と C の音程が別々のとき（$70 の bit7 = 0）に、役割の分かっていないビットが音を変えるか。nomod は、違いが見えるかの確かめ。only_m は M だけのキーオン"""
+    s = Score()
+    s.w((0x01, 0xFF), *((0x80 + c, 0x0F) for c in range(4)), (0x84, 0x0E))
+    s.wait(1.7)
+    marker(s)
+    rest = [*range(0x02, 0x10), *range(0x85, 0x100)]
+
+    def note(name, ctl=0, mkey=0, mtl=0x40, ckey=1, all_on=()):
+        s.op(0, MOD, tl=mtl)
+        s.op(0, CAR, tl=0x10)
+        s.w((0x70, 0x64 | ctl))
+        s.freq(0, 5, 280, op=MOD)
+        s.freq(0, 4, 320, op=CAR)
+        s.w(*((r, 0xFF) for r in all_on))
+        t0 = s.t
+        s.w((0x10, mkey << 7 | 1))
+        s.key(0, ckey)
+        s.wait(0.15)
+        s.seg(name, t0)
+        s.w(*((r, 0) for r in all_on), (0x10, 0x01), (0x70, 0x64))
+        s.quiet(0)
+
+    note('plain_0')
+    note('bit3', ctl=0x08)
+    note('bit4', ctl=0x10)
+    note('bit34', ctl=0x18)
+    note('mkey', mkey=1)
+    note('all', ctl=0x18, mkey=1)
+    note('rest', all_on=rest)
+    note('plain_1')
+    note('nomod', mtl=0xFF)
+    note('only_m', ckey=0, ctl=0x18, mkey=1, mtl=0x10)
+    return s.done()
+
+
+def mod_b7():
+    """M の $1x の bit7。C が鳴っている間に上げ下げして、M だけのキーとして働くか。VIB・WS・KSR と組み合わせて、音が変わるか"""
+    s = Score()
+    s.w((0x01, 0xFF), *((0x80 + c, 0x0F) for c in range(4)), (0x84, 0x0E))
+    s.wait(1.7)
+    marker(s)
+    # SR と RR は同じ 4 ビットなので、離したときにだけ消える M は、DR = 0 と SL = 15 で作る
+    kept = dict(dr=0, sl=15, sr=11)
+
+    def live(name, link, steps, mod, **car):
+        """steps は、0.08 秒ごとの (C のキー, M の bit7)"""
+        s.op(0, MOD, tl=0x30, mul=2, **mod)
+        s.op(0, CAR, tl=0x10, **car)
+        s.ctl(0, link=link)
+        for op in (MOD, CAR):
+            s.freq(0, 4, 320, op=op)
+        key, b7 = 0, 0
+        for i, (k, v) in enumerate(steps):
+            t0 = s.t
+            if v != b7:
+                s.w((0x10, v << 7 | 2))
+            if k != key:
+                s.key(0, k)
+            key, b7 = k, v
+            s.wait(0.08)
+            s.seg(f'{name}{link}_{i}', t0, key=k, b7=v)
+        s.w((0x10, 0x02))
+        s.quiet(0, gap=0.1)
+
+    for link in (1, 0):
+        live('gone', link, ((1, 0), (1, 1), (1, 0), (1, 1)), dict(dr=11, sl=15))    # M はすぐに消える
+        live('hold', link, ((1, 0), (1, 1), (1, 0)), kept)                          # M は鳴り続ける
+        live('held', link, ((1, 1), (1, 0), (1, 1)), kept)
+        live('free', link, ((1, 0), (0, 0), (0, 1), (0, 0)), kept)                  # C は離しても鳴り続け、M は離すと消える
+        live('stay', link, ((1, 1), (0, 1), (0, 0)), kept)
+    for name, bits in (('vib', 0x40), ('ws', 0x20), ('ksr', 0x10), ('three', 0x70)):
+        for v in (0, 1):
+            s.op(0, MOD, tl=0x38, mul=2, dr=6 if bits & 0x10 else 0, sl=15)
+            s.op(0, CAR, tl=0x10)
+            s.ctl(0, fb=4)
+            s.freq(0, 4, 320)
+            s.w((0x10, v << 7 | bits | 2))
+            t0 = s.t
+            s.key(0, 1)
+            s.wait(0.12)
+            s.seg(f'{name}_{v}', t0, key=1, b7=v)
+            s.w((0x10, 0x02))
+            s.quiet(0, gap=0.1)
+    return s.done()
+
+
 PARTS = {f.__name__: f for f in (smoke, pitch, indep, alias, level, env_decay, env_scale, env_attack, env_release, wave, rhythm,
                                  tl_edge, channels, mix, rekey, scale_low, bits, rhythm_rom, rhythm_step, rhythm_gate, rhythm_test, edges,
                                  rhythm_off, rekey_ar, test_level, unused_low, unused_high,
-                                 unused_bits, test_fm, test_rhythm, pan, test_hold, test_rate, damp)}
+                                 unused_bits, test_fm, test_rhythm, pan, test_hold, test_rate, damp, low_bits,
+                                 write_order, link0_bits, mod_b7)}
 
 
-MARKED = ('test_level', 'unused_low', 'unused_high', 'unused_bits', 'test_fm', 'test_rhythm', 'pan', 'test_hold', 'test_rate', 'damp')        # 頭に marker を置いた譜面
+MARKED = ('test_level', 'unused_low', 'unused_high', 'unused_bits', 'test_fm', 'test_rhythm', 'pan', 'test_hold', 'test_rate', 'damp', 'low_bits', 'write_order',
+          'link0_bits', 'mod_b7')        # 頭に marker を置いた譜面
 
 
 def main():
